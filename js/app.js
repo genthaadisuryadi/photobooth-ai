@@ -15,7 +15,11 @@ window.imgError = function(img) {
     img.src = FALLBACK_B64;
 };
 
-let appSettings = { apiKey: '', apiBaseUrl: 'https://api.openai.com/v1', aiModel: 'gpt-image-2.5-sunburst' };
+let appSettings = {
+    apiKey: '',
+    apiBaseUrl: 'https://yorai.id/api/v1',
+    aiModel: 'gpt-image-2-5-sunburst'
+};
 let availableStyles = {};
 let selectedStyleId = null;
 let selectedOptions = {};
@@ -50,7 +54,10 @@ if (document.readyState === 'loading') {
 async function loadSettings() {
     try {
         const response = await fetch(API_URLS.settings);
-        if (response.ok) { const data = await response.json(); appSettings = { ...appSettings, ...data }; }
+        if (response.ok) {
+            const data = await response.json();
+            appSettings = { ...appSettings, ...data };
+        }
     } catch (error) { console.error("Gagal load settings:", error); }
 }
 
@@ -387,13 +394,119 @@ async function validateTicket(token) {
     } catch (error) { if (errEl) errEl.innerText = "Gagal terhubung ke server API."; }
 }
 
+// ==========================================
+// HELPER UTILITAS AI & UPLOAD
+// ==========================================
 function dataURItoBlob(dataURI) {
     const byteString = atob(dataURI.split(',')[1]);
     const mimeString = dataURI.split(',')[0].split(':')[1].split(';')[0];
     const ab = new ArrayBuffer(byteString.length);
     const ia = new Uint8Array(ab);
     for (let i = 0; i < byteString.length; i++) { ia[i] = byteString.charCodeAt(i); }
-    return new Blob([ab], {type: mimeString});
+    return new Blob([ab], { type: mimeString });
+}
+
+function blobToDataURL(blob) {
+    return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onloadend = () => resolve(reader.result);
+        reader.onerror = reject;
+        reader.readAsDataURL(blob);
+    });
+}
+
+const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+async function generateWithYorAI(baseUrl, apiKey, modelSlug, promptText, originalImageUrl, updateProgress) {
+    // Pastikan format slug memakai strip (gpt-image-2-5-sunburst)
+    const cleanModel = (modelSlug || 'gpt-image-2-5-sunburst').trim().replace('2.5', '2-5');
+    const idempotencyKey = `pb-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+
+    updateProgress(35, "Mengirim permintaan ke YorAI (1K)...");
+    const createRes = await fetch(`${baseUrl}/jobs`, {
+        method: 'POST',
+        headers: {
+            'Authorization': `Bearer ${apiKey}`,
+            'Content-Type': 'application/json',
+            'Idempotency-Key': idempotencyKey
+        },
+        body: JSON.stringify({
+            model: cleanModel,
+            type: 'image-to-image',
+            input: {
+                aspect_ratio: 'auto',
+                background: 'auto',
+                input_urls: [originalImageUrl],
+                prompt: promptText,
+                resolution: '1K'
+            }
+        })
+    });
+
+    const jobData = await createRes.json().catch(() => ({}));
+    if (!createRes.ok || jobData.error) {
+        const msg = jobData?.error?.message || jobData?.message || `HTTP ${createRes.status}`;
+        throw new Error(`YorAI menolak request: ${msg}`);
+    }
+
+    const jobId = jobData.id;
+    if (!jobId) throw new Error("ID Job dari YorAI tidak ditemukan.");
+
+    // Polling status job sampai succeeded / failed
+    let currentJob = jobData;
+    const maxAttempts = 60; // ~2.5 menit
+    let attempt = 0;
+
+    while (currentJob.status !== 'succeeded') {
+        if (currentJob.status === 'failed' || currentJob.status === 'canceled') {
+            throw new Error(currentJob?.error?.message || `Proses AI berakhir dengan status: ${currentJob.status}`);
+        }
+        if (attempt >= maxAttempts) {
+            throw new Error("Waktu tunggu proses AI habis (timeout).");
+        }
+
+        const pct = Math.min(80, 40 + Math.round((attempt / 16) * 40));
+        const statusLabel = currentJob.status === 'running'
+            ? "AI sedang melukis gayamu..."
+            : "Menunggu antrean server YorAI...";
+        updateProgress(pct, statusLabel);
+
+        await sleep(2500);
+        attempt++;
+
+        const pollRes = await fetch(`${baseUrl}/jobs/${jobId}`, {
+            method: 'GET',
+            headers: { 'Authorization': `Bearer ${apiKey}` }
+        });
+        const pollData = await pollRes.json().catch(() => ({}));
+        if (!pollRes.ok) {
+            const msg = pollData?.error?.message || pollData?.message || `HTTP ${pollRes.status}`;
+            throw new Error(`Gagal memantau status job: ${msg}`);
+        }
+        currentJob = pollData;
+    }
+
+    const outputUrl = currentJob.outputs && currentJob.outputs[0] && currentJob.outputs[0].url;
+    if (!outputUrl) throw new Error("Job selesai, namun URL gambar hasil kosong.");
+
+    updateProgress(85, "Mengambil gambar hasil AI...");
+
+    // Ambil file dari YorAI menggunakan Bearer token agar aman jika endpoint /v1/files butuh auth
+    try {
+        const fileRes = await fetch(outputUrl, {
+            method: 'GET',
+            headers: { 'Authorization': `Bearer ${apiKey}` }
+        });
+        if (fileRes.ok) {
+            const fileBlob = await fileRes.blob();
+            const base64Img = await blobToDataURL(fileBlob);
+            return { finalImage: base64Img, isUrl: false };
+        }
+    } catch (e) {
+        console.warn("Fetch langsung file YorAI dilewati, lanjut lewat upload.php:", e);
+    }
+
+    return { finalImage: outputUrl, isUrl: true };
 }
 
 // ==========================================
@@ -415,7 +528,7 @@ window.processAI = async function() {
         updateProgress(10, "Verifikasi API Key...");
         if (!appSettings.apiKey) throw new Error("API Key belum diatur di Admin Panel!");
 
-        updateProgress(20, "Menganalisis opsi yang dipilih...");
+        updateProgress(18, "Menganalisis gaya yang dipilih...");
         const styleData = availableStyles[AppState.selectedStyle];
         let finalPrompt = styleData.prompt_template || "HD Portrait";
         
@@ -432,58 +545,89 @@ window.processAI = async function() {
 
         if (profileTextArr.length > 0) {
             const addedPrompt = profileTextArr.join(' ');
-            if (finalPrompt.includes('{profile_text}')) { finalPrompt = finalPrompt.replace('{profile_text}', addedPrompt); } 
-            else { finalPrompt += ' ' + addedPrompt; }
-        } else { finalPrompt = finalPrompt.replace('{profile_text}', ''); }
+            if (finalPrompt.includes('{prompt}')) {
+                finalPrompt = finalPrompt.replace('{prompt}', addedPrompt);
+            } else if (finalPrompt.includes('{profile_text}')) {
+                finalPrompt = finalPrompt.replace('{profile_text}', addedPrompt);
+            } else {
+                finalPrompt += ' ' + addedPrompt;
+            }
+        } else {
+            finalPrompt = finalPrompt.replace('{prompt}', '').replace('{profile_text}', '');
+        }
 
-        updateProgress(50, "Menerapkan gaya fotomu via AI...");
-        const formData = new FormData();
-        formData.append("image", dataURItoBlob(pbCapturedBase64), "image.png");
-        formData.append("prompt", finalPrompt.trim());
-        formData.append("model", appSettings.aiModel || "gpt-image-2.5-sunburst");
-        formData.append("n", "1");
-
-        const response = await fetch(`${appSettings.apiBaseUrl}/images/edits`, {
+        // Upload foto asli lebih dulu agar mendapat URL publik untuk input_urls YorAI & QR Foto Asli
+        updateProgress(26, "Menyimpan foto asli ke server...");
+        const resOri = await fetch(API_URLS.upload, {
             method: 'POST',
-            headers: { 'Authorization': `Bearer ${appSettings.apiKey}` },
-            body: formData
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ image: pbCapturedBase64 })
         });
-        
-        const data = await response.json();
-        if (data.error) throw new Error(data.error.message);
+        const dataOri = await resOri.json();
+        if (!dataOri.success || !dataOri.url) {
+            throw new Error("Gagal upload foto asli ke server.");
+        }
+        const originalHostedUrl = dataOri.url.startsWith('http') ? dataOri.url : getImageUrl(dataOri.url);
+
+        const baseUrl = (appSettings.apiBaseUrl || 'https://yorai.id/api/v1').replace(/\/+$/, '');
+        const useYorAI = baseUrl.includes('yorai.id') || appSettings.apiKey.startsWith('yor_');
 
         let finalImage = "";
         let isUrl = false;
-        
-        if (data.data && data.data[0]) {
-            if (data.data[0].b64_json) {
-                finalImage = `data:image/jpeg;base64,${data.data[0].b64_json}`;
-            } else if (data.data[0].url) {
-                finalImage = data.data[0].url;
-                isUrl = true; 
+
+        if (useYorAI) {
+            const yorResult = await generateWithYorAI(
+                baseUrl,
+                appSettings.apiKey,
+                appSettings.aiModel,
+                finalPrompt.trim(),
+                originalHostedUrl,
+                updateProgress
+            );
+            finalImage = yorResult.finalImage;
+            isUrl = yorResult.isUrl;
+        } else {
+            // Fallback jika suatu saat kembali ke endpoint kompatibel OpenAI
+            updateProgress(50, "Menerapkan gaya fotomu via AI...");
+            const formData = new FormData();
+            formData.append("image", dataURItoBlob(pbCapturedBase64), "image.png");
+            formData.append("prompt", finalPrompt.trim());
+            formData.append("model", appSettings.aiModel || "gpt-image-2.5-sunburst");
+            formData.append("n", "1");
+
+            const response = await fetch(`${baseUrl}/images/edits`, {
+                method: 'POST',
+                headers: { 'Authorization': `Bearer ${appSettings.apiKey}` },
+                body: formData
+            });
+            
+            const data = await response.json();
+            if (data.error) throw new Error(data.error.message);
+
+            if (data.data && data.data[0]) {
+                if (data.data[0].b64_json) {
+                    finalImage = `data:image/jpeg;base64,${data.data[0].b64_json}`;
+                } else if (data.data[0].url) {
+                    finalImage = data.data[0].url;
+                    isUrl = true;
+                }
             }
         }
 
         if (!finalImage) throw new Error("Format respons AI salah atau kosong.");
 
-        updateProgress(80, "Selesai! Mengunggah ke server...");
-        await finalizePhotoAndUpload(finalImage, pbCapturedBase64, isUrl);
+        updateProgress(92, "Menyimpan hasil AI ke server...");
+        await finalizePhotoAndUpload(finalImage, pbCapturedBase64, originalHostedUrl, isUrl);
         updateProgress(100, "Siap ditampilkan!");
     } catch (error) {
+        console.error("Error processAI:", error);
         alert(`Gagal memproses AI: ${error.message}`);
         window.switchScreen('screen-capture'); 
     }
-}
+};
 
-async function finalizePhotoAndUpload(aiImage, originalImageBase64, isUrl = false) {
+async function finalizePhotoAndUpload(aiImage, originalImageBase64, originalHostedUrl, isUrl = false) {
     try {
-        const resOri = await fetch(API_URLS.upload, { 
-            method: 'POST', 
-            headers: { 'Content-Type': 'application/json' }, 
-            body: JSON.stringify({ image: originalImageBase64 }) 
-        });
-        const dataOri = await resOri.json();
-
         const payloadAi = isUrl ? { image_url: aiImage } : { image: aiImage };
         const resAi = await fetch(API_URLS.upload, { 
             method: 'POST', 
@@ -492,20 +636,24 @@ async function finalizePhotoAndUpload(aiImage, originalImageBase64, isUrl = fals
         });
         const dataAi = await resAi.json();
 
-        if (dataOri.success && dataAi.success) {
+        if (dataAi.success && dataAi.url) {
+            const aiHostedUrl = dataAi.url.startsWith('http') ? dataAi.url : getImageUrl(dataAi.url);
+
             document.getElementById('result-original-img').src = originalImageBase64;
-            document.getElementById('result-final-img').src = dataAi.url;
+            document.getElementById('result-final-img').src = aiHostedUrl;
             
             document.getElementById('qrcode-original').innerHTML = "";
             document.getElementById('qrcode-ai').innerHTML = "";
             
-            new QRCode(document.getElementById('qrcode-original'), { text: dataOri.url, width: 120, height: 120 });
-            new QRCode(document.getElementById('qrcode-ai'), { text: dataAi.url, width: 120, height: 120 });
+            new QRCode(document.getElementById('qrcode-original'), { text: originalHostedUrl, width: 120, height: 120 });
+            new QRCode(document.getElementById('qrcode-ai'), { text: aiHostedUrl, width: 120, height: 120 });
             
             window.switchScreen('screen-result');
-        } else { throw new Error("Upload ke hosting gagal."); }
+        } else {
+            throw new Error("Upload hasil AI ke hosting gagal.");
+        }
     } catch (error) { 
-        alert("Gagal mengunggah foto ke jaringan."); 
+        alert("Gagal menyimpan foto hasil AI ke jaringan."); 
         window.switchScreen('screen-capture'); 
     }
 }
