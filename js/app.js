@@ -5,7 +5,8 @@ const API_URLS = {
     settings: 'https://api.agenticaicenter.id/settings.php',
     styles: 'https://api.agenticaicenter.id/styles.php',
     tickets: 'https://api.agenticaicenter.id/tickets.php',
-    upload: 'https://api.agenticaicenter.id/upload.php'
+    upload: 'https://api.agenticaicenter.id/upload.php',
+    yorai: 'https://api.agenticaicenter.id/yorai.php'
 };
 
 const FALLBACK_B64 = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI0MDAiIGhlaWdodD0iNDAwIj48cmVjdCB3aWR0aD0iNDAwIiBoZWlnaHQ9IjQwMCIgZmlsbD0iIzFjMWYyOCIvPjx0ZXh0IHg9IjUwJSIgeT0iNTAlIiBmb250LWZhbWlseT0ic2Fucy1zZXJpZiIgZm9udC1zaXplPSIxNCIgZmlsbD0iIzY2NiIgdGV4dC1hbmNob3I9Im1pZGRsZSIgYWxpZ25tZW50LWJhc2VsaW5lPSJtaWRkbGUiPk5vIEltYWdlPC90ZXh0Pjwvc3ZnPg==";
@@ -406,40 +407,25 @@ function dataURItoBlob(dataURI) {
     return new Blob([ab], { type: mimeString });
 }
 
-function blobToDataURL(blob) {
-    return new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onloadend = () => resolve(reader.result);
-        reader.onerror = reject;
-        reader.readAsDataURL(blob);
-    });
-}
-
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
 async function generateWithYorAI(baseUrl, apiKey, modelSlug, promptText, originalImageUrl, updateProgress) {
-    // Pastikan format slug memakai strip (gpt-image-2-5-sunburst)
     const cleanModel = (modelSlug || 'gpt-image-2-5-sunburst').trim().replace('2.5', '2-5');
     const idempotencyKey = `pb-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 
+    // 1. Buat Job via Proxy Server (bebas CORS)
     updateProgress(35, "Mengirim permintaan ke YorAI (1K)...");
-    const createRes = await fetch(`${baseUrl}/jobs`, {
+    const createRes = await fetch(API_URLS.yorai, {
         method: 'POST',
-        headers: {
-            'Authorization': `Bearer ${apiKey}`,
-            'Content-Type': 'application/json',
-            'Idempotency-Key': idempotencyKey
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+            action: 'create',
+            apiKey: apiKey,
+            baseUrl: baseUrl,
             model: cleanModel,
-            type: 'image-to-image',
-            input: {
-                aspect_ratio: 'auto',
-                background: 'auto',
-                input_urls: [originalImageUrl],
-                prompt: promptText,
-                resolution: '1K'
-            }
+            prompt: promptText,
+            imageUrl: originalImageUrl,
+            idempotencyKey: idempotencyKey
         })
     });
 
@@ -452,7 +438,7 @@ async function generateWithYorAI(baseUrl, apiKey, modelSlug, promptText, origina
     const jobId = jobData.id;
     if (!jobId) throw new Error("ID Job dari YorAI tidak ditemukan.");
 
-    // Polling status job sampai succeeded / failed
+    // 2. Polling status job via Proxy sampai succeeded / failed
     let currentJob = jobData;
     const maxAttempts = 60; // ~2.5 menit
     let attempt = 0;
@@ -474,9 +460,15 @@ async function generateWithYorAI(baseUrl, apiKey, modelSlug, promptText, origina
         await sleep(2500);
         attempt++;
 
-        const pollRes = await fetch(`${baseUrl}/jobs/${jobId}`, {
-            method: 'GET',
-            headers: { 'Authorization': `Bearer ${apiKey}` }
+        const pollRes = await fetch(API_URLS.yorai, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                action: 'status',
+                apiKey: apiKey,
+                baseUrl: baseUrl,
+                jobId: jobId
+            })
         });
         const pollData = await pollRes.json().catch(() => ({}));
         if (!pollRes.ok) {
@@ -489,24 +481,24 @@ async function generateWithYorAI(baseUrl, apiKey, modelSlug, promptText, origina
     const outputUrl = currentJob.outputs && currentJob.outputs[0] && currentJob.outputs[0].url;
     if (!outputUrl) throw new Error("Job selesai, namun URL gambar hasil kosong.");
 
+    // 3. Download file hasil lewat Proxy menjadi Base64 agar aman dari CORS & Auth YorAI
     updateProgress(85, "Mengambil gambar hasil AI...");
-
-    // Ambil file dari YorAI menggunakan Bearer token agar aman jika endpoint /v1/files butuh auth
-    try {
-        const fileRes = await fetch(outputUrl, {
-            method: 'GET',
-            headers: { 'Authorization': `Bearer ${apiKey}` }
-        });
-        if (fileRes.ok) {
-            const fileBlob = await fileRes.blob();
-            const base64Img = await blobToDataURL(fileBlob);
-            return { finalImage: base64Img, isUrl: false };
-        }
-    } catch (e) {
-        console.warn("Fetch langsung file YorAI dilewati, lanjut lewat upload.php:", e);
+    const dlRes = await fetch(API_URLS.yorai, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            action: 'download',
+            apiKey: apiKey,
+            fileUrl: outputUrl
+        })
+    });
+    const dlData = await dlRes.json().catch(() => ({}));
+    if (!dlRes.ok || !dlData.success || !dlData.image) {
+        const msg = dlData?.error?.message || `HTTP ${dlRes.status}`;
+        throw new Error(`Gagal mengambil file hasil: ${msg}`);
     }
 
-    return { finalImage: outputUrl, isUrl: true };
+    return { finalImage: dlData.image, isUrl: false };
 }
 
 // ==========================================
